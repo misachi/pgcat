@@ -2,6 +2,7 @@
 use arc_swap::ArcSwap;
 use log::{error, info};
 use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserializer, Serializer};
 use serde_derive::{Deserialize, Serialize};
@@ -348,6 +349,13 @@ pub struct General {
     #[serde(default = "General::default_validate_config")]
     pub validate_config: bool,
 
+    pub allow_auto_failover_detection: bool,
+    pub use_patroni_api: bool,
+    #[serde(default = "General::default_patroni_api_port")]
+    pub patroni_api_port: u16,
+    #[serde(default = "General::default_patroni_api_protocol")]
+    pub patroni_api_protocol: String,
+
     // Support for auth query
     pub auth_query: Option<String>,
     pub auth_query_user: Option<String>,
@@ -437,6 +445,14 @@ impl General {
     pub fn default_server_round_robin() -> bool {
         true
     }
+
+    pub fn default_patroni_api_port() -> u16 {
+        8008
+    }
+
+    pub fn default_patroni_api_protocol() -> String {
+        "http".into()
+    }
 }
 
 impl Default for General {
@@ -473,6 +489,10 @@ impl Default for General {
             admin_password: String::from("admin"),
             admin_auth_type: AuthType::MD5,
             validate_config: true,
+            use_patroni_api: false,
+            patroni_api_port: Self::default_patroni_api_port(),
+            patroni_api_protocol: Self::default_patroni_api_protocol(),
+            allow_auto_failover_detection: false,
             auth_query: None,
             auth_query_user: None,
             auth_query_password: None,
@@ -1245,6 +1265,16 @@ impl Config {
             "Default max server lifetime: {}ms",
             self.general.server_lifetime
         );
+        info!("Patroni API usage: {}", self.general.use_patroni_api);
+        info!(
+            "Patroni API port: {}", self.general.patroni_api_port
+        );
+        info!(
+            "Patroni API protocol: {}", self.general.patroni_api_protocol
+        );
+        info!(
+            "Primary failover: {}", self.general.allow_auto_failover_detection
+        );
         info!("Server round robin: {}", self.general.server_round_robin);
         match self.general.tls_certificate.clone() {
             Some(tls_certificate) => {
@@ -1580,6 +1610,40 @@ pub async fn parse(path: &str) -> Result<(), Error> {
 
     // Update the configuration globally.
     CONFIG.store(Arc::new(config.clone()));
+
+    Ok(())
+}
+
+pub async fn update_config(
+    path: &str, general: Option<General>,
+    plugins: Option<Plugins>,
+    pools: Option<HashMap<String, Pool>>
+) -> Result<(), Error> {
+    let mut config = get_config();
+
+    config.path = path.to_string();
+
+    if let Some(general) = general {
+        config.general = general;
+    }
+
+    if let Some(plugins) = plugins {
+        config.plugins = Some(plugins);
+    }
+
+    if let Some(pools) = pools {
+        config.pools = pools;
+    }
+
+    config.fill_up_auth_query_config();
+    config.validate()?;
+
+    // Update the configuration globally.
+    CONFIG.store(Arc::new(config.clone()));
+
+    let client_server_map: ClientServerMap = Arc::new(Mutex::new(HashMap::new()));
+
+    ConnectionPool::from_config(client_server_map).await?;
 
     Ok(())
 }

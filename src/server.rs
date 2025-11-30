@@ -1319,6 +1319,18 @@ impl Server {
         Ok(())
     }
 
+    pub async fn query_recovery(&mut self, query: &str) -> Result<Vec<String>, Error> {
+        debug!("Running `{}` on server {:?}", query, self.address);
+
+        let query = simple_query(query);
+
+        self.send(&query).await?;
+
+        let mut message = self.recv(None).await?;
+
+        parse_query_message(&mut message).await
+    }
+
     /// Perform any necessary cleanup before putting the server
     /// connection back in the pool
     pub async fn checkin_cleanup(&mut self) -> Result<(), Error> {
