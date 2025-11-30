@@ -17,6 +17,13 @@ enable_prometheus_exporter = true
 # Port at which prometheus exporter listens on.
 prometheus_exporter_port = 9930
 
+# Patroni configs. Enable use_patroni_api if using patroni for primary failover. Setting patroni_api_port
+# only makes if use_patroni_api is set to true
+use_patroni_api = false
+# patroni_api_port = 8008
+# patroni_api_protocol = "http"
+allow_auto_failover_detection = false
+
 # How long to wait before aborting a server connection (ms).
 connect_timeout = 5000 # milliseconds
 
