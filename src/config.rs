@@ -13,14 +13,16 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 
 use crate::dns_cache::CachedResolver;
 use crate::errors::Error;
-use crate::pool::{ClientServerMap, ConnectionPool};
+use crate::pool::{ClientServerMap, ConnectionPool, PoolSettings, get_all_pools};
+use crate::server::Server;
 use crate::sharding::ShardingFunction;
-use crate::stats::AddressStats;
+use crate::stats::{AddressStats, ClientStats};
 use crate::tls::{load_certs, load_keys};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1576,6 +1578,198 @@ pub fn get_idle_client_in_transaction_timeout() -> u64 {
     CONFIG.load().general.idle_client_in_transaction_timeout
 }
 
+async fn handle_failover(
+    address: &Address,
+    server: &mut Server,
+    start: Instant,
+    conn_pool: &ConnectionPool,
+    client_info: &ClientStats
+) -> Result<(), Error> {
+    let config = get_config();
+
+    if !config.general.allow_auto_failover_detection {
+        return Ok(());
+    }
+
+    let settings = &conn_pool.settings;
+    let addresses = conn_pool.get_addresses();
+
+    patroni_failover(settings, addresses, address, server, start, client_info).await;
+
+    Ok(())
+}
+
+pub async fn patroni_failover(
+    settings: &Arc<PoolSettings>,
+    addresses: &Vec<Vec<Address>>,
+    address: &Address,
+    server: &mut Server,
+    start: Instant,
+    client_info: &ClientStats
+) -> bool{
+    server.stats().tested();
+
+    match tokio::time::timeout(
+        tokio::time::Duration::from_millis(settings.healthcheck_timeout),
+        server.query_recovery("SELECT pg_is_in_recovery()"),
+    )
+    .await
+    {
+        // Check if health check succeeded.
+        Ok(res) => match res {
+            Ok(r) => {
+                info!(
+                    "Health check on instance {:?} returned: {:?}",
+                    address, r[0]
+                );
+
+                // If role is replica but db is not in recovery mode,
+                // it means there was a failover/switchover and this instance is now primary.
+                if address.role == Role::Replica && r[0] == "f" {
+                    let mut config = get_config();
+                    let pool = config
+                        .pools
+                        .get_mut(&settings.db)
+                        .unwrap();
+                    // Change the replica to primary in the config
+                    pool.shards
+                        .get_mut(&address.shard.to_string())
+                        .unwrap()
+                        .servers
+                        .get_mut(address.address_index)
+                        .unwrap()
+                        .role = Role::Primary;
+
+                    // Change all other hosts in the shard to replica
+                    let mut candidates = addresses
+                        .iter()
+                        .flatten()
+                        .filter(|address| address.role == Role::Primary)
+                        .collect::<Vec<&Address>>();
+                    candidates.retain(|addr| addr.shard == address.shard && addr.id != address.id); // Exclude self
+
+                    for addr in candidates {
+                        pool.shards
+                            .get_mut(&addr.shard.to_string())
+                            .unwrap()
+                            .servers
+                            .get_mut(addr.address_index)
+                            .unwrap()
+                            .role = Role::Replica;
+                    }
+                    let _ = update_config(&config.path, None, None, Some(config.pools)).await;
+                    let cfg = get_config();
+                    info!(
+                        "Detected failover/switchover. We are now a primary, updated config: {:?}",
+                        cfg.pools.get(&settings.db).unwrap()
+                    );
+                }
+
+                // If we are marked as primary but db is in recovery mode,
+                // it means there was a failover and this instance is now a replica.
+                else if address.role == Role::Primary && r[0] == "t" {
+                    let mut config = get_config();
+                    let pool = config
+                        .pools
+                        .get_mut(&settings.db)
+                        .unwrap();
+                    // Change the primary to replica in the config
+                    pool.shards
+                        .get_mut(&address.shard.to_string())
+                        .unwrap()
+                        .servers
+                        .get_mut(address.address_index)
+                        .unwrap()
+                        .role = Role::Replica;
+
+                    // Use Patroni API to find the new primary
+                    if config.general.use_patroni_api {
+                        info!(
+                            "Instance {:?} was primary but is now replica, checking Patroni API for new primary",
+                            address
+                        );
+
+                        // Call the endpoint "http://<host>:<port>/cluster" to get the current primary.
+                        // Any host in the cluster can be used to get this info
+                        let patroni_api_endpoint = format!(
+                            "{}://{}:{}/cluster",
+                            config.general.patroni_api_protocol, address.host, config.general.patroni_api_port
+                        );
+
+                        let client = reqwest::Client::new();
+                        let resp = client
+                            .get(&patroni_api_endpoint)
+                            .timeout(std::time::Duration::from_secs(2))
+                            .send()
+                            .await;
+
+                        match resp {
+                            Ok(response) => {
+                                let json: serde_json::Value = response.json().await.unwrap();
+                                for member in json["members"].as_array().unwrap() {
+                                    if member["role"] == "leader" {
+                                        let primary_host = member["host"].as_str().unwrap();
+                                        // Update the role of the new primary in the config
+                                        for shard in pool.shards.values_mut() {
+                                            for server in shard.servers.iter_mut() {
+                                                if server.host == primary_host {
+                                                    server.role = Role::Primary;
+                                                }
+                                            }
+                                        }
+                                        info!(
+                                            "Detected new primary at {}, updated config",
+                                            primary_host
+                                        );
+                                    }
+                                }
+                                let _ = update_config(&config.path, None, None, Some(config.pools)).await;
+                                let cfg = get_config();
+                                info!(
+                                    "Detected failover/switchover. We are now a replica, updated config: {:?}",
+                                    cfg.pools.get(&settings.db).unwrap()
+                                );
+                            }
+                            Err(err) => {
+                                error!(
+                                    "Failed to get Patroni cluster info from {}, error: {:?}",
+                                    patroni_api_endpoint, err
+                                );
+                                return false;
+                            }
+                        }
+                    }
+                }
+                let checkout_time: u64 = start.elapsed().as_micros() as u64;
+                client_info.checkout_success();
+                server
+                    .stats()
+                    .checkout_time(checkout_time, client_info.application_name());
+                server.stats().active(client_info.application_name());
+
+                return true;
+            }
+
+            // Health check failed.
+            Err(err) => {
+                error!(
+                    "Failed health check on instance {:?}, error: {:?}",
+                    address, err
+                );
+            }
+        },
+
+        // Health check timed out.
+        Err(err) => {
+            error!(
+                "Health check timeout on instance {:?}, error: {:?}",
+                address, err
+            );
+        }
+    }
+    false
+}
+
 /// Parse the configuration file located at the path.
 pub async fn parse(path: &str) -> Result<(), Error> {
     let mut contents = String::new();
@@ -1669,6 +1863,47 @@ pub async fn reload_config(client_server_map: ClientServerMap) -> Result<bool, E
     if old_config != new_config {
         info!("Config changed, reloading");
         ConnectionPool::from_config(client_server_map).await?;
+
+        if new_config.general.use_patroni_api {
+            let pools = get_all_pools();
+            for (_pid, pool) in pools {
+                let addresses = pool.get_addresses();
+                let databases = pool.get_databases();
+                for address in addresses.iter().flatten() {
+                    let client_stats = ClientStats::default();
+                    // Check if we can connect
+                    let mut conn = match databases[address.shard][address.address_index]
+                        .get()
+                        .await
+                    {
+                        Ok(conn) => {
+                            address.reset_error_count();
+                            conn
+                        }
+                        Err(err) => {
+                            error!(
+                                "Connection checkout error for instance {:?}, error: {:?}",
+                                address, err
+                            );
+                            pool.ban(address, crate::pool::BanReason::FailedCheckout, Some(&client_stats));
+                            address.stats.error();
+                            client_stats.checkout_error();
+                            continue;
+                        }
+                    };
+
+                    let server = &mut *conn;
+
+                    let _ = handle_failover(
+                        address,
+                        server,
+                        Instant::now(),
+                        &pool,
+                        &client_stats
+                    ).await;
+                }
+            }
+        }
         Ok(true)
     } else {
         Ok(false)
